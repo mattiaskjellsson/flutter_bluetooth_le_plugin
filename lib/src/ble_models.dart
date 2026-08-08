@@ -1,0 +1,179 @@
+class BleDevice {
+  final String id;
+  final String? name;
+  final int? rssi;
+  final List<String> serviceUuids;
+  final Map<String, List<int>> manufacturerData;
+
+  BleDevice({
+    required this.id,
+    this.name,
+    this.rssi,
+    this.serviceUuids = const [],
+    this.manufacturerData = const {},
+  });
+
+  factory BleDevice.fromJson(Map<Object?, Object?> json) {
+    return BleDevice(
+      id: json['id'] as String,
+      name: json['name'] as String?,
+      rssi: json['rssi'] as int?,
+      serviceUuids: (json['serviceUuids'] as List<Object?>?)?.cast<String>().toList() ?? [],
+      manufacturerData: (json['manufacturerData'] as Map<Object?, Object?>?)
+              ?.map((key, value) => MapEntry(
+                    key as String,
+                    (value as List<Object?>).cast<int>().toList(),
+                  )) ??
+          {},
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'name': name,
+        'rssi': rssi,
+        'serviceUuids': serviceUuids,
+        'manufacturerData': manufacturerData,
+      };
+}
+
+class ScanResult {
+  final BleDevice device;
+  final int? rssi;
+
+  ScanResult({required this.device, this.rssi});
+
+  factory ScanResult.fromJson(Map<Object?, Object?> json) {
+    return ScanResult(
+      device: BleDevice.fromJson(json['device'] as Map<Object?, Object?>),
+      rssi: json['rssi'] as int?,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'device': device.toJson(),
+        'rssi': rssi,
+      };
+}
+
+class BleCharacteristic {
+  final String uuid;
+  final String serviceUuid;
+  final int properties;
+
+  BleCharacteristic({
+    required this.uuid,
+    required this.serviceUuid,
+    required this.properties,
+  });
+
+  factory BleCharacteristic.fromJson(Map<Object?, Object?> json) {
+    return BleCharacteristic(
+      uuid: json['uuid'] as String,
+      serviceUuid: json['serviceUuid'] as String,
+      properties: json['properties'] as int,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'uuid': uuid,
+        'serviceUuid': serviceUuid,
+        'properties': properties,
+      };
+}
+
+class BleService {
+  final String uuid;
+  final List<BleCharacteristic> characteristics;
+
+  BleService({required this.uuid, this.characteristics = const []});
+
+  factory BleService.fromJson(Map<Object?, Object?> json) {
+    return BleService(
+      uuid: json['uuid'] as String,
+      characteristics: (json['characteristics'] as List<Object?>?)
+              ?.cast<Map<Object?, Object?>>()
+              .map(BleCharacteristic.fromJson)
+              .toList() ??
+          [],
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'uuid': uuid,
+        'characteristics': characteristics.map((c) => c.toJson()).toList(),
+      };
+}
+
+enum BleConnectionState {
+  disconnected,
+  connecting,
+  connected,
+  disconnecting,
+}
+
+class ConnectionStateUpdate {
+  final String deviceId;
+  final BleConnectionState connectionState;
+
+  ConnectionStateUpdate({
+    required this.deviceId,
+    required this.connectionState,
+  });
+
+  factory ConnectionStateUpdate.fromJson(Map<Object?, Object?> json) {
+    return ConnectionStateUpdate(
+      deviceId: json['deviceId'] as String,
+      connectionState: _connectionStateFromString(json['connectionState'] as String),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'deviceId': deviceId,
+        'connectionState': connectionState.name,
+      };
+}
+
+class CharacteristicValue {
+  final String deviceId;
+  final String serviceUuid;
+  final String characteristicUuid;
+  final List<int> value;
+
+  CharacteristicValue({
+    required this.deviceId,
+    required this.serviceUuid,
+    required this.characteristicUuid,
+    required this.value,
+  });
+
+  factory CharacteristicValue.fromJson(Map<Object?, Object?> json) {
+    return CharacteristicValue(
+      deviceId: json['deviceId'] as String,
+      serviceUuid: json['serviceUuid'] as String,
+      characteristicUuid: json['characteristicUuid'] as String,
+      value: (json['value'] as List<Object?>).cast<int>().toList(),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'deviceId': deviceId,
+        'serviceUuid': serviceUuid,
+        'characteristicUuid': characteristicUuid,
+        'value': value,
+      };
+}
+
+BleConnectionState _connectionStateFromString(String state) {
+  switch (state) {
+    case 'connecting':
+      return BleConnectionState.connecting;
+    case 'connected':
+      return BleConnectionState.connected;
+    case 'disconnecting':
+      return BleConnectionState.disconnecting;
+    case 'disconnected':
+    default:
+      return BleConnectionState.disconnected;
+  }
+}
