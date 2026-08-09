@@ -258,7 +258,7 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
   ) -> [String: Any] {
     return [
       "deviceId": deviceId,
-      "serviceUuid": characteristic.service.uuid.uuidString,
+      "serviceUuid": characteristic.service?.uuid.uuidString ?? "",
       "characteristicUuid": characteristic.uuid.uuidString,
       "value": characteristic.value?.map { Int($0) } ?? [],
     ]
@@ -400,7 +400,7 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
     error: Error?
   ) {
     let deviceId = peripheral.identifier.uuidString
-    let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service.uuid.uuidString, characteristicUuid: characteristic.uuid.uuidString)
+    let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service?.uuid.uuidString ?? "", characteristicUuid: characteristic.uuid.uuidString)
 
     if let result = readResults.removeValue(forKey: key) {
       DispatchQueue.main.async {
@@ -426,7 +426,7 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
     error: Error?
   ) {
     let deviceId = peripheral.identifier.uuidString
-    let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service.uuid.uuidString, characteristicUuid: characteristic.uuid.uuidString)
+    let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service?.uuid.uuidString ?? "", characteristicUuid: characteristic.uuid.uuidString)
 
     if let result = writeResults.removeValue(forKey: key) {
       DispatchQueue.main.async {
@@ -445,7 +445,7 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
     error: Error?
   ) {
     let deviceId = peripheral.identifier.uuidString
-    let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service.uuid.uuidString, characteristicUuid: characteristic.uuid.uuidString)
+    let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service?.uuid.uuidString ?? "", characteristicUuid: characteristic.uuid.uuidString)
 
     if let result = notifyResults.removeValue(forKey: key) {
       DispatchQueue.main.async {
