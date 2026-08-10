@@ -28,9 +28,12 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import android.util.Log
 
 private val CLIENT_CHARACTERISTIC_CONFIG_UUID =
     UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+private const val TAG = "FlutterBlePlugin"
 
 /** FlutterBlePlugin */
 class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware {
@@ -60,6 +63,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     private val readResults = ConcurrentHashMap<String, MethodChannel.Result>()
     private val writeResults = ConcurrentHashMap<String, MethodChannel.Result>()
     private val notifyResults = ConcurrentHashMap<String, MethodChannel.Result>()
+
+    // Track write-in-progress per request key to prevent concurrent writes to same characteristic
+    private val writeInProgress = ConcurrentHashMap<String, Boolean>()
+
+    // Track closed GATTs to avoid double-closing
+    private val closedGatts = ConcurrentHashMap<String, Boolean>()
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -109,8 +118,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         stopScan()
-        gattConnections.values.forEach { it.close() }
+        gattConnections.keys.forEach { safeCloseGatt(it) }
         gattConnections.clear()
+        closedGatts.clear()
         channel.setMethodCallHandler(null)
         scanEventChannel.setStreamHandler(null)
         connectionStateEventChannel.setStreamHandler(null)
@@ -169,9 +179,16 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             return
         }
 
+        if (bluetoothAdapter?.isEnabled != true) {
+            result.error("bluetooth_off", "Bluetooth adapter is turned off.", null)
+            return
+        }
+
         if (scanCallback != null) {
             stopScan()
         }
+
+        Log.d(TAG, "Starting BLE scan with serviceUuids=${serviceUuids}")
 
         val serviceUuids = (arguments?.get("serviceUuids") as? List<*>)
             ?.filterIsInstance<String>()
@@ -212,6 +229,7 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         scanCallback?.let {
             bluetoothLeScanner?.stopScan(it)
             scanCallback = null
+            Log.d(TAG, "Stopped BLE scan")
         }
     }
 
@@ -232,7 +250,11 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
         sendConnectionState(deviceId, "connecting")
         connectResults[deviceId] = result
-        gattConnections[deviceId]?.close()
+        // Close any previous connection for this device safely before connecting
+        gattConnections[deviceId]?.let {
+            safeCloseGatt(deviceId)
+        }
+        Log.d(TAG, "Connecting to device $deviceId")
         gattConnections[deviceId] = device.connectGatt(context, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 val id = gatt.device.address
@@ -252,15 +274,10 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                         )
 
                         // Close and remove connection if still present
-                        gattConnections.remove(id)?.let { prevGatt ->
-                            try {
-                                prevGatt.close()
-                            } catch (e: Exception) {
-                                // ignore
-                            }
-                        }
+                        safeCloseGatt(id)
 
                         // Clean up any pending request results for this device
+                        Log.d(TAG, "Device $id disconnected; cleaned up pending requests")
                         val prefix = "$id|"
                         discoverResults.remove(getRequestKey(id, "discoverServices", ""))
                         readResults.keys.filter { it.startsWith(prefix) }.forEach { readResults.remove(it) }
@@ -323,6 +340,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                         null,
                     )
                 }
+                // Clear write-in-progress flag for the characteristic
+                writeInProgress.remove(requestKey)
+                Log.d(TAG, "Write completed for $requestKey with status $status")
             }
 
             override fun onDescriptorWrite(
@@ -345,6 +365,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                             null,
                         )
                     }
+                    // Descriptor write may be part of enabling notifications; clear any write-in-progress flag
+                    writeInProgress.remove(requestKey)
+                    Log.d(TAG, "Descriptor write completed for $requestKey with status $status")
                 }
             }
 
@@ -353,6 +376,7 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 characteristic: BluetoothGattCharacteristic,
             ) {
                 notificationSink?.success(createNotificationEvent(gatt.device.address, characteristic))
+                Log.d(TAG, "Notification received from ${gatt.device.address} ${characteristic.uuid}")
             }
         })
     }
@@ -368,10 +392,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
         try {
             // Request a graceful disconnect then close the GATT to free resources.
+            Log.d(TAG, "Disconnect requested for device $deviceId")
             gatt.disconnect()
-            gatt.close()
+            // Use safeCloseGatt to avoid double-close races and ensure map cleanup
+            deviceId?.let { safeCloseGatt(it) }
         } catch (e: Exception) {
-            // ignore close errors
+            Log.w(TAG, "Error while disconnecting $deviceId: ${e.message}")
         } finally {
             deviceId?.let { gattConnections.remove(it) }
         }
@@ -392,6 +418,8 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         if (!gatt.discoverServices()) {
             discoverResults.remove(getRequestKey(deviceId, "discoverServices", ""))
             result.error("discover_failed", "Service discovery failed to start.", null)
+        } else {
+            Log.d(TAG, "Service discovery started for $deviceId")
         }
     }
 
@@ -449,10 +477,20 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
 
-        writeResults[getRequestKey(deviceId, serviceUuid, characteristicUuid)] = result
+        val requestKey = getRequestKey(deviceId, serviceUuid, characteristicUuid)
+        // Prevent concurrent writes to the same characteristic
+        if (writeInProgress.putIfAbsent(requestKey, true) != null) {
+            result.error("write_in_progress", "A write to this characteristic is already in progress.", null)
+            return
+        }
+
+        writeResults[requestKey] = result
         if (!gatt.writeCharacteristic(characteristic)) {
-            writeResults.remove(getRequestKey(deviceId, serviceUuid, characteristicUuid))
+            writeInProgress.remove(requestKey)
+            writeResults.remove(requestKey)
             result.error("write_failed", "Characteristic write failed to start.", null)
+        } else {
+            Log.d(TAG, "Write started for $requestKey")
         }
     }
 
@@ -633,5 +671,25 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
     override fun onDetachedFromActivity() {
         activity = null
+    }
+
+    private fun safeCloseGatt(deviceId: String) {
+        try {
+            val removed = gattConnections.remove(deviceId)
+            if (removed != null) {
+                if (closedGatts.putIfAbsent(deviceId, true) == null) {
+                    try {
+                        removed.close()
+                        Log.d(TAG, "Closed GATT for $deviceId")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error closing GATT for $deviceId: ${e.message}")
+                    }
+                } else {
+                    Log.d(TAG, "GATT for $deviceId already closed")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "safeCloseGatt error for $deviceId: ${e.message}")
+        }
     }
 }
