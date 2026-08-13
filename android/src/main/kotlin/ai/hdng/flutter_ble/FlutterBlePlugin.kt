@@ -13,8 +13,13 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanRecord
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -46,6 +51,10 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     private var connectionStateSink: EventChannel.EventSink? = null
     private var notificationSink: EventChannel.EventSink? = null
 
+    private var hasScanListeners = false
+    private var hasConnectionStateListeners = false
+    private var hasNotificationListeners = false
+
     private var context: Context? = null
     private var activity: Activity? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
@@ -63,12 +72,15 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     private val readResults = ConcurrentHashMap<String, MethodChannel.Result>()
     private val writeResults = ConcurrentHashMap<String, MethodChannel.Result>()
     private val notifyResults = ConcurrentHashMap<String, MethodChannel.Result>()
+    private val mtuResults = ConcurrentHashMap<String, MethodChannel.Result>()
 
     // Track write-in-progress per request key to prevent concurrent writes to same characteristic
     private val writeInProgress = ConcurrentHashMap<String, Boolean>()
 
     // Track closed GATTs to avoid double-closing
     private val closedGatts = ConcurrentHashMap<String, Boolean>()
+    private var bluetoothStateReceiver: BroadcastReceiver? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -80,14 +92,30 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         channel = MethodChannel(binding.binaryMessenger, "flutter_ble")
         channel.setMethodCallHandler(this)
 
+        bluetoothStateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                    cleanupActiveConnections("adapter_state_change")
+                }
+            }
+        }
+        context?.registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+
         scanEventChannel = EventChannel(binding.binaryMessenger, "flutter_ble/scan")
         scanEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 scanSink = events
+                hasScanListeners = true
             }
-
+ 
             override fun onCancel(arguments: Any?) {
                 scanSink = null
+                hasScanListeners = false
+                if (!hasScanListeners) {
+                    stopScan()
+                }
             }
         })
 
@@ -96,10 +124,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         connectionStateEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 connectionStateSink = events
+                hasConnectionStateListeners = true
             }
-
+ 
             override fun onCancel(arguments: Any?) {
                 connectionStateSink = null
+                hasConnectionStateListeners = false
             }
         })
 
@@ -108,19 +138,31 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         notificationEventChannel.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 notificationSink = events
+                hasNotificationListeners = true
             }
-
+ 
             override fun onCancel(arguments: Any?) {
                 notificationSink = null
+                hasNotificationListeners = false
             }
         })
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        stopScan()
-        gattConnections.keys.forEach { safeCloseGatt(it) }
-        gattConnections.clear()
-        closedGatts.clear()
+        try {
+            bluetoothStateReceiver?.let { receiver ->
+                context?.unregisterReceiver(receiver)
+            }
+        } catch (_: IllegalArgumentException) {
+            // Receiver was not registered.
+        }
+
+        cleanupActiveConnections("engine_detached")
+        context = null
+        activity = null
+        bluetoothAdapter = null
+        bluetoothLeScanner = null
+        bluetoothStateReceiver = null
         channel.setMethodCallHandler(null)
         scanEventChannel.setStreamHandler(null)
         connectionStateEventChannel.setStreamHandler(null)
@@ -133,11 +175,10 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 result.success("Android ${Build.VERSION.RELEASE}")
             }
             "startScan" -> {
-                if (!hasPermissions()) {
-                    result.error("permission_required", "Required Bluetooth permissions are not granted.", null)
-                } else {
-                    startScan(call.arguments as? Map<String, Any?>, result)
+                if (!ensurePermissions(result)) {
+                    return
                 }
+                startScan(call.arguments as? Map<String, Any?>, result)
             }
             "stopScan" -> {
                 stopScan()
@@ -148,6 +189,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             }
             "checkPermissions" -> {
                 result.success(hasPermissions())
+            }
+            "getAdapterState" -> {
+                result.success(getAdapterState())
+            }
+            "requestMtu" -> {
+                requestMtu(call.arguments as? Map<String, Any?>, result)
             }
             "connect" -> {
                 connect(call.arguments as? Map<String, Any?>, result)
@@ -188,8 +235,6 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             stopScan()
         }
 
-        Log.d(TAG, "Starting BLE scan with serviceUuids=${serviceUuids}")
-
         val serviceUuids = (arguments?.get("serviceUuids") as? List<*>)
             ?.filterIsInstance<String>()
             ?.mapNotNull { uuidString ->
@@ -200,6 +245,7 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 }
             }
 
+        Log.d(TAG, "Starting BLE scan with serviceUuids=$serviceUuids")
         val filters = serviceUuids?.map { serviceUuid ->
             ScanFilter.Builder()
                 .setServiceUuid(android.os.ParcelUuid(serviceUuid))
@@ -209,15 +255,19 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         scanCallback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val scanRecord = result.scanRecord
-                scanSink?.success(sendScanResult(result.device, result.rssi, scanRecord))
+                runOnMain {
+                    scanSink?.success(sendScanResult(result.device, result.rssi, scanRecord))
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {
-                scanSink?.error(
-                    "scan_failed",
-                    "Scan failed with error code $errorCode",
-                    null,
-                )
+                runOnMain {
+                    scanSink?.error(
+                        "scan_failed",
+                        "Scan failed with error code $errorCode",
+                        null,
+                    )
+                }
             }
         }
 
@@ -234,6 +284,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun connect(arguments: Map<String, Any?>?, result: MethodChannel.Result) {
+        if (!verifyBluetoothAvailable(result)) return
+        if (!ensurePermissions(result)) return
+
         val deviceId = arguments?.get("deviceId") as? String
         val adapter = bluetoothAdapter
         if (deviceId == null || adapter == null) {
@@ -261,16 +314,16 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 when (newState) {
                     BluetoothGatt.STATE_CONNECTED -> {
                         sendConnectionState(id, "connected")
-                        connectResults.remove(id)?.success(null)
+                        replySuccess(connectResults.remove(id), null)
                     }
                     BluetoothGatt.STATE_DISCONNECTED -> {
                         // Report disconnected, resolve any pending connect result as an error,
                         // and clean up the GATT connection to avoid resource leaks.
                         sendConnectionState(id, "disconnected")
-                        connectResults.remove(id)?.error(
+                        replyError(
+                            connectResults.remove(id),
                             "connection_failed",
                             "Disconnected while attempting connection.",
-                            null,
                         )
 
                         // Close and remove connection if still present
@@ -278,11 +331,11 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
                         // Clean up any pending request results for this device
                         Log.d(TAG, "Device $id disconnected; cleaned up pending requests")
-                        val prefix = "$id|"
-                        discoverResults.remove(getRequestKey(id, "discoverServices", ""))
-                        readResults.keys.filter { it.startsWith(prefix) }.forEach { readResults.remove(it) }
-                        writeResults.keys.filter { it.startsWith(prefix) }.forEach { writeResults.remove(it) }
-                        notifyResults.keys.filter { it.startsWith(prefix) }.forEach { notifyResults.remove(it) }
+                        failPendingResultsForDevice(
+                            deviceId = id,
+                            code = "connection_lost",
+                            message = "Peripheral connection was lost.",
+                        )
                     }
                 }
             }
@@ -290,12 +343,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                 val requestKey = getRequestKey(gatt.device.address, "discoverServices", "")
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    discoverResults.remove(requestKey)?.success(createServices(gatt.services))
+                    replySuccess(discoverResults.remove(requestKey), createServices(gatt.services))
                 } else {
-                    discoverResults.remove(requestKey)?.error(
+                    replyError(
+                        discoverResults.remove(requestKey),
                         "discover_failed",
                         "Service discovery failed with status $status",
-                        null,
                     )
                 }
             }
@@ -311,12 +364,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                     characteristic.uuid.toString(),
                 )
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    readResults.remove(requestKey)?.success(characteristic.value?.toList() ?: emptyList<Int>())
+                    replySuccess(readResults.remove(requestKey), characteristic.value?.toList() ?: emptyList<Int>())
                 } else {
-                    readResults.remove(requestKey)?.error(
+                    replyError(
+                        readResults.remove(requestKey),
                         "read_failed",
                         "Characteristic read failed with status $status",
-                        null,
                     )
                 }
             }
@@ -332,12 +385,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                     characteristic.uuid.toString(),
                 )
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    writeResults.remove(requestKey)?.success(null)
+                    replySuccess(writeResults.remove(requestKey), null)
                 } else {
-                    writeResults.remove(requestKey)?.error(
+                    replyError(
+                        writeResults.remove(requestKey),
                         "write_failed",
                         "Characteristic write failed with status $status",
-                        null,
                     )
                 }
                 // Clear write-in-progress flag for the characteristic
@@ -357,12 +410,12 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                         descriptor.characteristic.uuid.toString(),
                     )
                     if (status == BluetoothGatt.GATT_SUCCESS) {
-                        notifyResults.remove(requestKey)?.success(null)
+                        replySuccess(notifyResults.remove(requestKey), null)
                     } else {
-                        notifyResults.remove(requestKey)?.error(
+                        replyError(
+                            notifyResults.remove(requestKey),
                             "notify_failed",
                             "Descriptor write failed with status $status",
-                            null,
                         )
                     }
                     // Descriptor write may be part of enabling notifications; clear any write-in-progress flag
@@ -375,8 +428,20 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic,
             ) {
-                notificationSink?.success(createNotificationEvent(gatt.device.address, characteristic))
+                runOnMain {
+                    notificationSink?.success(createNotificationEvent(gatt.device.address, characteristic))
+                }
                 Log.d(TAG, "Notification received from ${gatt.device.address} ${characteristic.uuid}")
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                val deviceId = gatt.device.address
+                val pending = mtuResults.remove(deviceId) ?: return
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    replySuccess(pending, mtu)
+                } else {
+                    replyError(pending, "mtu_failed", "MTU request failed with status $status")
+                }
             }
         })
     }
@@ -406,6 +471,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun discoverServices(arguments: Map<String, Any?>?, result: MethodChannel.Result) {
+        if (!verifyBluetoothAvailable(result)) return
+        if (!ensurePermissions(result)) return
+
         val deviceId = arguments?.get("deviceId") as? String
         val gatt = deviceId?.let { gattConnections[it] }
 
@@ -424,6 +492,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun readCharacteristic(arguments: Map<String, Any?>?, result: MethodChannel.Result) {
+        if (!verifyBluetoothAvailable(result)) return
+        if (!ensurePermissions(result)) return
+
         val deviceId = arguments?.get("deviceId") as? String
         val serviceUuid = arguments?.get("serviceUuid") as? String
         val characteristicUuid = arguments?.get("characteristicUuid") as? String
@@ -450,6 +521,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun writeCharacteristic(arguments: Map<String, Any?>?, result: MethodChannel.Result) {
+        if (!verifyBluetoothAvailable(result)) return
+        if (!ensurePermissions(result)) return
+
         val deviceId = arguments?.get("deviceId") as? String
         val serviceUuid = arguments?.get("serviceUuid") as? String
         val characteristicUuid = arguments?.get("characteristicUuid") as? String
@@ -495,6 +569,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun setNotification(arguments: Map<String, Any?>?, result: MethodChannel.Result) {
+        if (!verifyBluetoothAvailable(result)) return
+        if (!ensurePermissions(result)) return
+
         val deviceId = arguments?.get("deviceId") as? String
         val serviceUuid = arguments?.get("serviceUuid") as? String
         val characteristicUuid = arguments?.get("characteristicUuid") as? String
@@ -532,6 +609,29 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         result.success(null)
     }
 
+    private fun requestMtu(arguments: Map<String, Any?>?, result: MethodChannel.Result) {
+        if (!verifyBluetoothAvailable(result)) return
+        if (!ensurePermissions(result)) return
+
+        val deviceId = arguments?.get("deviceId") as? String
+        val requestedMtu = arguments?.get("mtu") as? Int
+        val gatt = deviceId?.let { gattConnections[it] }
+        if (gatt == null || requestedMtu == null) {
+            result.error("invalid_arguments", "Invalid requestMtu arguments.", null)
+            return
+        }
+        if (requestedMtu < 23) {
+            result.error("invalid_mtu", "Requested MTU must be >= 23.", null)
+            return
+        }
+
+        mtuResults[deviceId] = result
+        if (!gatt.requestMtu(requestedMtu)) {
+            mtuResults.remove(deviceId)
+            result.error("mtu_failed", "MTU request failed to start.", null)
+        }
+    }
+
     private fun sendScanResult(
         device: BluetoothDevice,
         rssi: Int,
@@ -563,10 +663,60 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun sendConnectionState(deviceId: String, state: String) {
-        connectionStateSink?.success(mapOf(
-            "deviceId" to deviceId,
-            "connectionState" to state,
-        ))
+        runOnMain {
+            connectionStateSink?.success(mapOf(
+                "deviceId" to deviceId,
+                "connectionState" to state,
+            ))
+        }
+    }
+
+    private fun failPendingResultsForDevice(deviceId: String, code: String, message: String) {
+        replyError(discoverResults.remove(getRequestKey(deviceId, "discoverServices", "")), code, message)
+        replyError(mtuResults.remove(deviceId), code, message)
+
+        val prefix = "$deviceId|"
+        val readKeys = readResults.keys.filter { it.startsWith(prefix) }.toList()
+        for (key in readKeys) {
+            replyError(readResults.remove(key), code, message)
+        }
+
+        val writeKeys = writeResults.keys.filter { it.startsWith(prefix) }.toList()
+        for (key in writeKeys) {
+            replyError(writeResults.remove(key), code, message)
+        }
+
+        val notifyKeys = notifyResults.keys.filter { it.startsWith(prefix) }.toList()
+        for (key in notifyKeys) {
+            replyError(notifyResults.remove(key), code, message)
+        }
+
+        val inProgressKeys = writeInProgress.keys.filter { it.startsWith(prefix) }.toList()
+        for (key in inProgressKeys) {
+            writeInProgress.remove(key)
+        }
+    }
+
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+            return
+        }
+        mainHandler.post(action)
+    }
+
+    private fun replySuccess(result: MethodChannel.Result?, value: Any?) {
+        if (result == null) return
+        runOnMain {
+            result.success(value)
+        }
+    }
+
+    private fun replyError(result: MethodChannel.Result?, code: String, message: String) {
+        if (result == null) return
+        runOnMain {
+            result.error(code, message, null)
+        }
     }
 
     private fun createServices(services: List<BluetoothGattService>): List<Map<String, Any?>> {
@@ -601,13 +751,51 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         "$deviceId|$serviceUuid|$characteristicUuid"
 
     // Permissions helpers
+    private fun ensurePermissions(result: MethodChannel.Result): Boolean {
+        if (!hasPermissions()) {
+            val missing = getRequiredPermissions().filter {
+                ActivityCompat.checkSelfPermission(context ?: activity ?: return false, it) != PackageManager.PERMISSION_GRANTED
+            }
+            result.error(
+                "permission_required",
+                "Required Bluetooth permissions are not granted. Missing: ${missing.joinToString()}",
+                null,
+            )
+            return false
+        }
+        return true
+    }
+
+    private fun verifyBluetoothAvailable(result: MethodChannel.Result): Boolean {
+        if (bluetoothAdapter == null) {
+            result.error("bluetooth_not_available", "Bluetooth adapter is unavailable.", null)
+            return false
+        }
+
+        if (bluetoothAdapter?.isEnabled != true) {
+            result.error("bluetooth_off", "Bluetooth adapter is turned off.", null)
+            return false
+        }
+
+        return true
+    }
+
+    private fun getAdapterState(): String {
+        val adapter = bluetoothAdapter ?: return "unsupported"
+        return when (adapter.state) {
+            BluetoothAdapter.STATE_ON -> "poweredOn"
+            BluetoothAdapter.STATE_OFF -> "poweredOff"
+            BluetoothAdapter.STATE_TURNING_ON,
+            BluetoothAdapter.STATE_TURNING_OFF -> "resetting"
+            else -> "unknown"
+        }
+    }
+
     private fun getRequiredPermissions(): Array<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-                Manifest.permission.ACCESS_FINE_LOCATION
             )
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -624,13 +812,15 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     private fun requestPermissions(result: MethodChannel.Result) {
         val act = activity
         if (act == null) {
-            // No activity available; cannot request, return current status
+            // No activity available; cannot request, return current status.
             result.success(false)
             return
         }
 
         val perms = getRequiredPermissions()
-        val missing = perms.filter { ActivityCompat.checkSelfPermission(act, it) != PackageManager.PERMISSION_GRANTED }
+        val missing = perms.filter {
+            ActivityCompat.checkSelfPermission(act, it) != PackageManager.PERMISSION_GRANTED
+        }
         if (missing.isEmpty()) {
             result.success(true)
             return
@@ -645,13 +835,9 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
         binding.addRequestPermissionsResultListener(object : PluginRegistry.RequestPermissionsResultListener {
-            override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>?, grantResults: IntArray?): Boolean {
+            override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray): Boolean {
                 val result = pendingPermissionResults.remove(requestCode)
                 if (result != null) {
-                    if (grantResults == null) {
-                        result.success(false)
-                        return true
-                    }
                     val granted = grantResults.all { it == PackageManager.PERMISSION_GRANTED }
                     result.success(granted)
                     return true
@@ -663,6 +849,7 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
     override fun onDetachedFromActivityForConfigChanges() {
         activity = null
+        stopScan()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
@@ -671,6 +858,40 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
     override fun onDetachedFromActivity() {
         activity = null
+        cleanupActiveConnections("activity_detached")
+    }
+
+    private fun cleanupActiveConnections(reason: String) {
+        Log.d(TAG, "Cleaning up BLE state: $reason")
+        stopScan()
+        val connectedDeviceIds = gattConnections.keys.toList()
+        connectedDeviceIds.forEach { safeCloseGatt(it) }
+        gattConnections.clear()
+        closedGatts.clear()
+
+        pendingPermissionResults.values.forEach { it.success(false) }
+        pendingPermissionResults.clear()
+
+        connectResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
+        connectResults.clear()
+        connectedDeviceIds.forEach {
+            failPendingResultsForDevice(
+                deviceId = it,
+                code = "lifecycle_cleanup",
+                message = "Bluetooth session was interrupted.",
+            )
+        }
+        discoverResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
+        discoverResults.clear()
+        readResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
+        readResults.clear()
+        writeResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
+        writeResults.clear()
+        notifyResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
+        notifyResults.clear()
+        mtuResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
+        mtuResults.clear()
+        writeInProgress.clear()
     }
 
     private fun safeCloseGatt(deviceId: String) {

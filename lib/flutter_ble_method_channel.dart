@@ -29,6 +29,19 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
   @visibleForTesting
   final EventChannel notificationEventChannel = _notificationEventChannel;
 
+  final Map<String, Stream<ScanResult>> _scanStreams = {};
+  Stream<ConnectionStateUpdate>? _sharedConnectionStateStream;
+  Stream<CharacteristicValue>? _sharedNotificationStream;
+  final Map<String, Future<void>> _deviceWriteQueues = {};
+
+  String _scanKey(List<String>? serviceUuids) {
+    if (serviceUuids == null || serviceUuids.isEmpty) {
+      return 'all';
+    }
+    final sorted = List<String>.from(serviceUuids)..sort();
+    return sorted.join(',');
+  }
+
   @override
   Future<String?> getPlatformVersion() async {
     return methodChannel.invokeMethod<String>('getPlatformVersion');
@@ -36,30 +49,51 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
 
   @override
   Stream<ScanResult> scanForDevices({List<String>? serviceUuids}) {
-    return Stream.multi((controller) {
-      final arguments = <String, Object?>{
-        'serviceUuids': serviceUuids,
-      };
+    final key = _scanKey(serviceUuids);
+    final arguments = <String, Object?>{
+      'serviceUuids': serviceUuids,
+    };
 
-      final subscription = scanEventChannel
+    return _scanStreams.putIfAbsent(
+      key,
+      () => scanEventChannel
           .receiveBroadcastStream(arguments)
-          .listen(
-        (event) {
-          controller.add(ScanResult.fromJson(
-            Map<Object?, Object?>.from(event as Map<Object?, Object?>),
-          ));
-        },
-        onError: controller.addError,
-        onDone: controller.close,
-      );
-
-      methodChannel.invokeMethod<void>('startScan', arguments).catchError(controller.addError);
-
-      controller.onCancel = () async {
-        await subscription.cancel();
-        await methodChannel.invokeMethod<void>('stopScan');
-      };
-    });
+          .map((event) {
+            return ScanResult.fromJson(
+              Map<Object?, Object?>.from(event as Map<Object?, Object?>),
+            );
+          })
+          .asBroadcastStream(
+            onListen: (StreamSubscription<dynamic>? subscription) {
+              methodChannel
+                  .invokeMethod<void>('startScan', arguments)
+                  .catchError((Object error, StackTrace stack) {
+                FlutterError.reportError(
+                  FlutterErrorDetails(
+                    exception: error,
+                    stack: stack,
+                    library: 'flutter_ble',
+                    context: ErrorDescription('while starting scan'),
+                  ),
+                );
+              });
+            },
+            onCancel: (StreamSubscription<dynamic>? subscription) {
+              methodChannel.invokeMethod<void>('stopScan').catchError(
+                (Object error, StackTrace stack) {
+                  FlutterError.reportError(
+                    FlutterErrorDetails(
+                      exception: error,
+                      stack: stack,
+                      library: 'flutter_ble',
+                      context: ErrorDescription('while stopping scan'),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+    );
   }
 
   @override
@@ -80,6 +114,24 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
   }
 
   @override
+  Future<BleAdapterState> getAdapterState() async {
+    final state = await methodChannel.invokeMethod<String>('getAdapterState');
+    return bleAdapterStateFromString(state ?? 'unknown');
+  }
+
+  @override
+  Future<int> requestMtu(String deviceId, int mtu) async {
+    final negotiatedMtu = await methodChannel.invokeMethod<int>(
+      'requestMtu',
+      <String, Object?>{
+        'deviceId': deviceId,
+        'mtu': mtu,
+      },
+    );
+    return negotiatedMtu ?? mtu;
+  }
+
+  @override
   Future<void> connect(String deviceId) async {
     await methodChannel.invokeMethod<void>('connect', <String, Object?>{
       'deviceId': deviceId,
@@ -94,15 +146,20 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
   }
 
   @override
-  Stream<ConnectionStateUpdate> deviceConnectionState(String deviceId) {
-    return connectionStateEventChannel
-        .receiveBroadcastStream(<String, Object?>{
-          'deviceId': deviceId,
-        })
+  Stream<ConnectionStateUpdate> connectionStateStream() {
+    _sharedConnectionStateStream ??= connectionStateEventChannel
+        .receiveBroadcastStream()
         .map((event) => ConnectionStateUpdate.fromJson(
               Map<Object?, Object?>.from(event as Map<Object?, Object?>),
             ))
-        .where((update) => update.deviceId == deviceId);
+        .asBroadcastStream();
+ 
+    return _sharedConnectionStateStream!;
+  }
+
+  @override
+  Stream<ConnectionStateUpdate> deviceConnectionState(String deviceId) {
+    return connectionStateStream().where((update) => update.deviceId == deviceId);
   }
 
   @override
@@ -145,13 +202,30 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
     List<int> value, {
     bool withResponse = true,
   }) async {
-    await methodChannel.invokeMethod<void>('writeCharacteristic', <String, Object?>{
+    final arguments = <String, Object?>{
       'deviceId': deviceId,
       'serviceUuid': serviceUuid,
       'characteristicUuid': characteristicUuid,
       'value': value,
       'withResponse': withResponse,
+    };
+
+    final previousQueue = _deviceWriteQueues[deviceId] ?? Future<void>.value();
+    final writeFuture = previousQueue
+        .catchError((Object _) {})
+        .then((_) => methodChannel.invokeMethod<void>('writeCharacteristic', arguments));
+
+    late final Future<void> queueTail;
+    queueTail = writeFuture
+        .catchError((Object error, StackTrace stackTrace) {})
+        .whenComplete(() {
+      if (identical(_deviceWriteQueues[deviceId], queueTail)) {
+        _deviceWriteQueues.remove(deviceId);
+      }
     });
+    _deviceWriteQueues[deviceId] = queueTail;
+
+    await writeFuture;
   }
 
   @override
@@ -160,20 +234,22 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
     String serviceUuid,
     String characteristicUuid,
   ) {
-    return Stream.multi((controller) {
-      final arguments = <String, Object?>{
-        'deviceId': deviceId,
-        'serviceUuid': serviceUuid,
-        'characteristicUuid': characteristicUuid,
-      };
+    final arguments = <String, Object?>{
+      'deviceId': deviceId,
+      'serviceUuid': serviceUuid,
+      'characteristicUuid': characteristicUuid,
+    };
 
-      final subscription = notificationEventChannel
-          .receiveBroadcastStream(arguments)
-          .listen(
-        (event) {
-          final value = CharacteristicValue.fromJson(
-            Map<Object?, Object?>.from(event as Map<Object?, Object?>),
-          );
+    _sharedNotificationStream ??= notificationEventChannel
+        .receiveBroadcastStream()
+        .map((event) => CharacteristicValue.fromJson(
+              Map<Object?, Object?>.from(event as Map<Object?, Object?>),
+            ))
+        .asBroadcastStream();
+
+    return Stream.multi((controller) {
+      final subscription = _sharedNotificationStream!.listen(
+        (value) {
           if (value.deviceId == deviceId &&
               value.serviceUuid == serviceUuid &&
               value.characteristicUuid == characteristicUuid) {

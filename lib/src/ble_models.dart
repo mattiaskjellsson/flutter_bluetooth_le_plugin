@@ -112,6 +112,19 @@ enum BleConnectionState {
   disconnecting,
 }
 
+enum BleAdapterState {
+  unknown,
+  resetting,
+  unsupported,
+  unauthorized,
+  poweredOff,
+  poweredOn,
+}
+
+String normalizeDeviceId(String deviceId) {
+  return deviceId.trim().toLowerCase();
+}
+
 class ConnectionStateUpdate {
   final String deviceId;
   final BleConnectionState connectionState;
@@ -175,5 +188,23 @@ BleConnectionState _connectionStateFromString(String state) {
     case 'disconnected':
     default:
       return BleConnectionState.disconnected;
+  }
+}
+
+BleAdapterState bleAdapterStateFromString(String state) {
+  switch (state) {
+    case 'resetting':
+      return BleAdapterState.resetting;
+    case 'unsupported':
+      return BleAdapterState.unsupported;
+    case 'unauthorized':
+      return BleAdapterState.unauthorized;
+    case 'poweredOff':
+      return BleAdapterState.poweredOff;
+    case 'poweredOn':
+      return BleAdapterState.poweredOn;
+    case 'unknown':
+    default:
+      return BleAdapterState.unknown;
   }
 }

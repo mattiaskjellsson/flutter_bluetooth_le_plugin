@@ -22,6 +22,8 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
   private var readResults = [String: FlutterResult]()
   private var writeResults = [String: FlutterResult]()
   private var notifyResults = [String: FlutterResult]()
+  private var writeInProgress = Set<String>()
+  private let stateLock = NSLock()
 
   public static func register(with registrar: FlutterPluginRegistrar) {
     let instance = FlutterBlePlugin()
@@ -46,6 +48,14 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       startScan(call.arguments as? [String: Any], result: result)
     case "stopScan":
       stopScan(result: result)
+    case "requestPermissions":
+      requestPermissions(result: result)
+    case "checkPermissions":
+      checkPermissions(result: result)
+    case "getAdapterState":
+      result(stateDescription(centralManager.state))
+    case "requestMtu":
+      requestMtu(call.arguments as? [String: Any], result: result)
     case "connect":
       connect(call.arguments as? [String: Any], result: result)
     case "disconnect":
@@ -93,7 +103,9 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
     }
 
     peripheralToConnect.delegate = self
+    stateLock.lock()
     connectResults[deviceId] = result
+    stateLock.unlock()
     connectionStateSink?(eventData(deviceId: deviceId, state: "connecting"))
     centralManager.connect(peripheralToConnect, options: nil)
   }
@@ -118,7 +130,9 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       return
     }
 
+    stateLock.lock()
     discoverResults[deviceId] = result
+    stateLock.unlock()
     peripheral.discoverServices(nil)
   }
 
@@ -137,7 +151,10 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    readResults[requestKey(deviceId: deviceId, serviceUuid: serviceUuid, characteristicUuid: characteristicUuid)] = result
+    let requestKey = requestKey(deviceId: deviceId, serviceUuid: serviceUuid, characteristicUuid: characteristicUuid)
+    stateLock.lock()
+    readResults[requestKey] = result
+    stateLock.unlock()
     peripheral.readValue(for: characteristic)
   }
 
@@ -160,7 +177,11 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
     let data = Data(value.map { UInt8($0) })
     let withResponse = arguments?["withResponse"] as? Bool ?? true
     let type: CBCharacteristicWriteType = withResponse ? .withResponse : .withoutResponse
-    writeResults[requestKey(deviceId: deviceId, serviceUuid: serviceUuid, characteristicUuid: characteristicUuid)] = result
+    let requestKey = requestKey(deviceId: deviceId, serviceUuid: serviceUuid, characteristicUuid: characteristicUuid)
+    stateLock.lock()
+    writeInProgress.insert(requestKey)
+    writeResults[requestKey] = result
+    stateLock.unlock()
     peripheral.writeValue(data, for: characteristic, type: type)
   }
 
@@ -179,17 +200,25 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    notifyResults[requestKey(deviceId: deviceId, serviceUuid: serviceUuid, characteristicUuid: characteristicUuid)] = result
+    let requestKey = requestKey(deviceId: deviceId, serviceUuid: serviceUuid, characteristicUuid: characteristicUuid)
+    stateLock.lock()
+    notifyResults[requestKey] = result
+    stateLock.unlock()
     peripheral.setNotifyValue(true, for: characteristic)
   }
 
   private func peripheralForIdentifier(_ uuid: UUID) -> CBPeripheral? {
+    stateLock.lock()
     if let peripheral = peripherals[uuid] {
+      stateLock.unlock()
       return peripheral
     }
+    stateLock.unlock()
     let found = centralManager.retrievePeripherals(withIdentifiers: [uuid]).first
     if let found = found {
+      stateLock.lock()
       peripherals[uuid] = found
+      stateLock.unlock()
     }
     return found
   }
@@ -214,6 +243,18 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
     ]
   }
 
+  private func stateDescription(_ state: CBManagerState) -> String {
+    switch state {
+    case .unknown: return "unknown"
+    case .resetting: return "resetting"
+    case .unsupported: return "unsupported"
+    case .unauthorized: return "unauthorized"
+    case .poweredOff: return "poweredOff"
+    case .poweredOn: return "poweredOn"
+    @unknown default: return "unknown"
+    }
+  }
+
   private func createScanResult(
     peripheral: CBPeripheral,
     advertisementData: [String: Any],
@@ -228,7 +269,7 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
     return [
       "device": [
         "id": peripheral.identifier.uuidString,
-        "name": peripheral.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String,
+        "name": peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "",
         "rssi": rssi.intValue,
         "serviceUuids": serviceUuids,
         "manufacturerData": manufacturerData,
@@ -263,13 +304,122 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       "value": characteristic.value?.map { Int($0) } ?? [],
     ]
   }
+
+  private func requestPermissions(result: @escaping FlutterResult) {
+    result(centralManager.state != .unauthorized)
+  }
+
+  private func checkPermissions(result: @escaping FlutterResult) {
+    result(centralManager.state != .unauthorized)
+  }
+
+  private func requestMtu(_ arguments: [String: Any]?, result: @escaping FlutterResult) {
+    guard centralManager.state == .poweredOn else {
+      result(FlutterError(code: "bluetooth_not_ready", message: "Bluetooth is not powered on.", details: nil))
+      return
+    }
+
+    guard let deviceId = arguments?["deviceId"] as? String,
+          let uuid = UUID(uuidString: deviceId),
+          let _ = arguments?["mtu"] as? Int,
+          let peripheral = peripherals[uuid] else {
+      result(FlutterError(code: "invalid_arguments", message: "Invalid requestMtu arguments.", details: nil))
+      return
+    }
+
+    let negotiatedMtu = peripheral.maximumWriteValueLength(for: .withoutResponse) + 3
+    result(negotiatedMtu)
+  }
+
+  private func cleanupPeripheral(deviceId: String, errorCode: String = "connection_lost", errorMessage: String = "Peripheral connection was lost.") {
+    let prefix = "\(deviceId)|"
+    var connectResult: FlutterResult?
+    var discoverResult: FlutterResult?
+    var readResultsToResolve: [FlutterResult] = []
+    var writeResultsToResolve: [FlutterResult] = []
+    var notifyResultsToResolve: [FlutterResult] = []
+
+    stateLock.lock()
+    if let uuid = UUID(uuidString: deviceId) {
+      peripherals.removeValue(forKey: uuid)
+    }
+    pendingCharacteristicDiscovery.removeValue(forKey: deviceId)
+    connectResult = connectResults.removeValue(forKey: deviceId)
+    discoverResult = discoverResults.removeValue(forKey: deviceId)
+
+    for key in readResults.keys.filter({ $0.hasPrefix(prefix) }) {
+      if let result = readResults.removeValue(forKey: key) {
+        readResultsToResolve.append(result)
+      }
+    }
+    for key in writeResults.keys.filter({ $0.hasPrefix(prefix) }) {
+      if let result = writeResults.removeValue(forKey: key) {
+        writeResultsToResolve.append(result)
+      }
+    }
+    for key in notifyResults.keys.filter({ $0.hasPrefix(prefix) }) {
+      if let result = notifyResults.removeValue(forKey: key) {
+        notifyResultsToResolve.append(result)
+      }
+    }
+    for key in Array(writeInProgress).filter({ $0.hasPrefix(prefix) }) {
+      writeInProgress.remove(key)
+    }
+    stateLock.unlock()
+
+    let error = FlutterError(code: errorCode, message: errorMessage, details: nil)
+    connectResult?(error)
+    discoverResult?(error)
+    readResultsToResolve.forEach { $0(error) }
+    writeResultsToResolve.forEach { $0(error) }
+    notifyResultsToResolve.forEach { $0(error) }
+  }
+
+  private func allTrackedDeviceIds() -> Set<String> {
+    stateLock.lock()
+    let peripheralIds = peripherals.keys.map(\.uuidString)
+    let connectIds = connectResults.keys
+    let discoverIds = discoverResults.keys
+    let pendingIds = pendingCharacteristicDiscovery.keys
+    let readIds = readResults.keys.compactMap { $0.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first }.map(String.init)
+    let writeIds = writeResults.keys.compactMap { $0.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first }.map(String.init)
+    let notifyIds = notifyResults.keys.compactMap { $0.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first }.map(String.init)
+    stateLock.unlock()
+    return Set(peripheralIds + connectIds + discoverIds + pendingIds + readIds + writeIds + notifyIds)
+  }
+
+  private func failAllPendingOperations(
+    errorCode: String,
+    errorMessage: String,
+    emitDisconnectedEvent: Bool
+  ) {
+    let deviceIds = allTrackedDeviceIds()
+    for deviceId in deviceIds {
+      if emitDisconnectedEvent {
+        connectionStateSink?(eventData(deviceId: deviceId, state: "disconnected"))
+      }
+      cleanupPeripheral(deviceId: deviceId, errorCode: errorCode, errorMessage: errorMessage)
+    }
+  }
 }
 
 extension FlutterBlePlugin: CBCentralManagerDelegate {
   public func centralManagerDidUpdateState(_ central: CBCentralManager) {
     if central.state != .poweredOn {
       DispatchQueue.main.async { [weak self] in
-        self?.scanSink?(FlutterError(code: "bluetooth_off", message: "Bluetooth is not powered on.", details: nil))
+        guard let self = self else {
+          return
+        }
+        self.scanSink?(FlutterError(code: "bluetooth_off", message: "Bluetooth is not powered on.", details: nil))
+        self.centralManager.stopScan()
+        self.peripherals.values.forEach { peripheral in
+          self.centralManager.cancelPeripheralConnection(peripheral)
+        }
+        self.failAllPendingOperations(
+          errorCode: "bluetooth_off",
+          errorMessage: "Bluetooth is powered off.",
+          emitDisconnectedEvent: true
+        )
       }
     }
   }
@@ -280,7 +430,9 @@ extension FlutterBlePlugin: CBCentralManagerDelegate {
     advertisementData: [String: Any],
     rssi RSSI: NSNumber,
   ) {
+    stateLock.lock()
     peripherals[peripheral.identifier] = peripheral
+    stateLock.unlock()
     DispatchQueue.main.async { [weak self] in
       self?.scanSink?(self?.createScanResult(peripheral: peripheral, advertisementData: advertisementData, rssi: RSSI) ?? [:])
     }
@@ -290,7 +442,9 @@ extension FlutterBlePlugin: CBCentralManagerDelegate {
     let deviceId = peripheral.identifier.uuidString
     DispatchQueue.main.async { [weak self] in
       self?.connectionStateSink?(self?.eventData(deviceId: deviceId, state: "connected") ?? [:])
+      self?.stateLock.lock()
       self?.connectResults.removeValue(forKey: deviceId)?(nil)
+      self?.stateLock.unlock()
     }
     peripheral.delegate = self
   }
@@ -303,8 +457,10 @@ extension FlutterBlePlugin: CBCentralManagerDelegate {
     let deviceId = peripheral.identifier.uuidString
     DispatchQueue.main.async { [weak self] in
       self?.connectionStateSink?(self?.eventData(deviceId: deviceId, state: "disconnected") ?? [:])
-      self?.connectResults.removeValue(forKey: deviceId)?(
-        FlutterError(code: "connect_failed", message: error?.localizedDescription ?? "Failed to connect.", details: nil)
+      self?.cleanupPeripheral(
+        deviceId: deviceId,
+        errorCode: "connect_failed",
+        errorMessage: error?.localizedDescription ?? "Failed to connect."
       )
     }
   }
@@ -317,20 +473,11 @@ extension FlutterBlePlugin: CBCentralManagerDelegate {
     let deviceId = peripheral.identifier.uuidString
     DispatchQueue.main.async { [weak self] in
       self?.connectionStateSink?(self?.eventData(deviceId: deviceId, state: "disconnected") ?? [:])
-
-      // Clean up references and pending state for the disconnected peripheral to avoid leaks
-      self?.peripherals.removeValue(forKey: peripheral.identifier)
-      self?.pendingCharacteristicDiscovery.removeValue(forKey: deviceId)
-      self?.discoverResults.removeValue(forKey: deviceId)
-
-      // Remove any pending request results related to this device
-      let prefix = "\(deviceId)|"
-      let readKeys = self?.readResults.keys.filter { $0.hasPrefix(prefix) } ?? []
-      for key in readKeys { self?.readResults.removeValue(forKey: key) }
-      let writeKeys = self?.writeResults.keys.filter { $0.hasPrefix(prefix) } ?? []
-      for key in writeKeys { self?.writeResults.removeValue(forKey: key) }
-      let notifyKeys = self?.notifyResults.keys.filter { $0.hasPrefix(prefix) } ?? []
-      for key in notifyKeys { self?.notifyResults.removeValue(forKey: key) }
+      self?.cleanupPeripheral(
+        deviceId: deviceId,
+        errorCode: "connection_lost",
+        errorMessage: error?.localizedDescription ?? "Peripheral connection was lost."
+      )
     }
   }
 }
@@ -338,15 +485,17 @@ extension FlutterBlePlugin: CBCentralManagerDelegate {
 extension FlutterBlePlugin: CBPeripheralDelegate {
   public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
     let deviceId = peripheral.identifier.uuidString
-    guard let result = discoverResults[deviceId] else {
+    guard discoverResults[deviceId] != nil else {
       return
     }
 
     if let error = error {
       DispatchQueue.main.async { [weak self] in
+        self?.stateLock.lock()
         self?.discoverResults.removeValue(forKey: deviceId)?(
           FlutterError(code: "discover_failed", message: error.localizedDescription, details: nil)
         )
+        self?.stateLock.unlock()
       }
       return
     }
@@ -373,24 +522,33 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
 
     if let error = error {
       DispatchQueue.main.async { [weak self] in
+        self?.stateLock.lock()
         self?.discoverResults.removeValue(forKey: deviceId)?(
           FlutterError(code: "discover_failed", message: error.localizedDescription, details: nil)
         )
         self?.pendingCharacteristicDiscovery.removeValue(forKey: deviceId)
+        self?.stateLock.unlock()
       }
       return
     }
 
+    stateLock.lock()
     if var remaining = pendingCharacteristicDiscovery[deviceId] {
       remaining -= 1
       if remaining <= 0 {
         pendingCharacteristicDiscovery.removeValue(forKey: deviceId)
+        stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
+          self?.stateLock.lock()
           self?.discoverResults.removeValue(forKey: deviceId)?(self?.createServices(peripheral.services) ?? [])
+          self?.stateLock.unlock()
         }
       } else {
         pendingCharacteristicDiscovery[deviceId] = remaining
+        stateLock.unlock()
       }
+    } else {
+      stateLock.unlock()
     }
   }
 
@@ -402,7 +560,10 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
     let deviceId = peripheral.identifier.uuidString
     let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service?.uuid.uuidString ?? "", characteristicUuid: characteristic.uuid.uuidString)
 
-    if let result = readResults.removeValue(forKey: key) {
+    stateLock.lock()
+    let readResult = readResults.removeValue(forKey: key)
+    stateLock.unlock()
+    if let result = readResult {
       DispatchQueue.main.async {
         if let error = error {
           result(FlutterError(code: "read_failed", message: error.localizedDescription, details: nil))
@@ -428,7 +589,11 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
     let deviceId = peripheral.identifier.uuidString
     let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service?.uuid.uuidString ?? "", characteristicUuid: characteristic.uuid.uuidString)
 
-    if let result = writeResults.removeValue(forKey: key) {
+    stateLock.lock()
+    writeInProgress.remove(key)
+    let writeResult = writeResults.removeValue(forKey: key)
+    stateLock.unlock()
+    if let result = writeResult {
       DispatchQueue.main.async {
         if let error = error {
           result(FlutterError(code: "write_failed", message: error.localizedDescription, details: nil))
@@ -447,7 +612,10 @@ extension FlutterBlePlugin: CBPeripheralDelegate {
     let deviceId = peripheral.identifier.uuidString
     let key = requestKey(deviceId: deviceId, serviceUuid: characteristic.service?.uuid.uuidString ?? "", characteristicUuid: characteristic.uuid.uuidString)
 
-    if let result = notifyResults.removeValue(forKey: key) {
+    stateLock.lock()
+    let notifyResult = notifyResults.removeValue(forKey: key)
+    stateLock.unlock()
+    if let result = notifyResult {
       DispatchQueue.main.async {
         if let error = error {
           result(FlutterError(code: "notify_failed", message: error.localizedDescription, details: nil))

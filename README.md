@@ -76,3 +76,5 @@ Add Bluetooth usage descriptions to your app `Info.plist`:
 
 This plugin provides a cross-platform BLE API. It assumes the host app manages user permissions and Bluetooth availability.
 
+For apps that need a uniform identifier format across platforms, use `FlutterBle().normalizeDeviceId(deviceId)` before storing or comparing IDs. The helper trims whitespace and lowercases the value so Android MAC-style IDs and iOS/macOS UUIDs can be compared consistently.
+

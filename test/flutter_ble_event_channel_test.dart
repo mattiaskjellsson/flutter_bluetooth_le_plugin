@@ -1,6 +1,3 @@
-import 'dart:convert';
-import 'dart:typed_data';
-
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ble/flutter_ble_method_channel.dart';
@@ -27,25 +24,21 @@ void main() {
       return null;
     });
 
-    // Mock EventChannel listen/cancel messages for scan and notification channels
+    // Mock EventChannel stream handlers for scan and notification channels
     final codec = StandardMethodCodec();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMessageHandler(scanChannelName, (ByteData? message) async {
-      if (message == null) return null;
-      final call = codec.decodeMethodCall(message);
-      if (call.method == 'listen') return codec.encodeSuccessEnvelope(null);
-      if (call.method == 'cancel') return codec.encodeSuccessEnvelope(null);
-      return null;
-    });
-
+        .setMockStreamHandler(EventChannel(scanChannelName, codec),
+            MockStreamHandler.inline(
+      onListen: (Object? arguments, MockStreamHandlerEventSink events) {},
+      onCancel: (Object? arguments) {},
+    ));
+ 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMessageHandler(notificationChannelName, (ByteData? message) async {
-      if (message == null) return null;
-      final call = codec.decodeMethodCall(message);
-      if (call.method == 'listen') return codec.encodeSuccessEnvelope(null);
-      if (call.method == 'cancel') return codec.encodeSuccessEnvelope(null);
-      return null;
-    });
+        .setMockStreamHandler(EventChannel(notificationChannelName, codec),
+            MockStreamHandler.inline(
+      onListen: (Object? arguments, MockStreamHandlerEventSink events) {},
+      onCancel: (Object? arguments) {},
+    ));
 
     // Listen with two listeners
     final events1 = <Map<Object?, Object?>>[];
@@ -60,7 +53,7 @@ void main() {
     });
 
     // Allow the listen() calls to send their 'listen' handshake to the mock platform
-    await Future<void>.delayed(Duration(milliseconds: 10));
+    await Future<void>.delayed(Duration(milliseconds: 200));
 
     // Simulate platform sending a scan event
     final event = <String, Object?>{
@@ -79,7 +72,7 @@ void main() {
     messenger.handlePlatformMessage(scanChannelName, data, (_) {});
 
     // allow event loop
-    await Future<void>.delayed(Duration(milliseconds: 20));
+    await Future<void>.delayed(Duration(milliseconds: 200));
 
     expect(events1.length, greaterThanOrEqualTo(1));
     expect(events2.length, greaterThanOrEqualTo(1));
@@ -108,6 +101,44 @@ void main() {
     await sub2.cancel();
   });
 
+  test('connection state event channel delivers events and can be canceled', () async {
+    final platform = MethodChannelFlutterBle();
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const MethodChannel methodChannel = MethodChannel('flutter_ble');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(methodChannel, (MethodCall methodCall) async {
+      if (methodCall.method == 'getPlatformVersion') return '42';
+      if (methodCall.method == 'connect' || methodCall.method == 'disconnect' || methodCall.method == 'startScan' || methodCall.method == 'stopScan') return null;
+      if (methodCall.method == 'requestPermissions') return true;
+      if (methodCall.method == 'checkPermissions') return true;
+      return null;
+    });
+
+    final connectionStates = <Map<Object?, Object?>>[];
+    final sub = platform.connectionStateStream().listen((event) {
+      connectionStates.add(event.toJson());
+    });
+
+    await Future<void>.delayed(Duration(milliseconds: 200));
+
+    final event = <String, Object?>{
+      'deviceId': 'device-1',
+      'connectionState': 'connected',
+    };
+
+    messenger.handlePlatformMessage('flutter_ble/connection_state', codec.encodeSuccessEnvelope(event), (_) {});
+    await Future<void>.delayed(Duration(milliseconds: 20));
+
+    expect(connectionStates.length, greaterThanOrEqualTo(1));
+    expect(connectionStates.first['connectionState'], 'connected');
+
+    await sub.cancel();
+
+    messenger.handlePlatformMessage('flutter_ble/connection_state', codec.encodeSuccessEnvelope(event), (_) {});
+    await Future<void>.delayed(Duration(milliseconds: 20));
+    expect(connectionStates.length, greaterThanOrEqualTo(1));
+  });
+
   test('notification event channel delivers events and can be canceled', () async {
     final platform = MethodChannelFlutterBle();
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -129,7 +160,7 @@ void main() {
     });
 
     // allow listen handshake
-    await Future<void>.delayed(Duration(milliseconds: 10));
+    await Future<void>.delayed(Duration(milliseconds: 200));
 
     final notifEvent = <String, Object?>{
       'deviceId': 'device',

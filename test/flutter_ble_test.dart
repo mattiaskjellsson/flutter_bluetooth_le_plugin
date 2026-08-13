@@ -36,6 +36,20 @@ class MockFlutterBlePlatform
   Future<bool> checkPermissions() => Future.value(true);
 
   @override
+  Future<BleAdapterState> getAdapterState() => Future.value(BleAdapterState.poweredOn);
+
+  @override
+  Future<int> requestMtu(String deviceId, int mtu) => Future.value(mtu);
+
+  @override
+  Stream<ConnectionStateUpdate> connectionStateStream() {
+    return Stream.value(ConnectionStateUpdate(
+      deviceId: 'device',
+      connectionState: BleConnectionState.connected,
+    ));
+  }
+
+  @override
   Stream<ConnectionStateUpdate> deviceConnectionState(String deviceId) {
     return Stream.value(ConnectionStateUpdate(
       deviceId: deviceId,
@@ -120,6 +134,17 @@ void main() {
     FlutterBlePlatform.instance = MockFlutterBlePlatform();
     await expectLater(FlutterBle().connect('device'), completes);
     await expectLater(FlutterBle().disconnect('device'), completes);
+  });
+
+  test('requestMtu returns requested value', () async {
+    FlutterBlePlatform.instance = MockFlutterBlePlatform();
+    final mtu = await FlutterBle().requestMtu('device', 128);
+    expect(mtu, 128);
+  });
+
+  test('normalizeDeviceId lowercases and trims input', () {
+    FlutterBlePlatform.instance = MockFlutterBlePlatform();
+    expect(FlutterBle().normalizeDeviceId('  ABC-123  '), 'abc-123');
   });
 
   test('discoverServices returns an empty list', () async {

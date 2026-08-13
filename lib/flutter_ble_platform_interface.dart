@@ -46,12 +46,24 @@ abstract class FlutterBlePlatform extends PlatformInterface {
     throw UnimplementedError('checkPermissions() has not been implemented.');
   }
 
+  Future<BleAdapterState> getAdapterState() {
+    throw UnimplementedError('getAdapterState() has not been implemented.');
+  }
+
+  Future<int> requestMtu(String deviceId, int mtu) {
+    throw UnimplementedError('requestMtu() has not been implemented.');
+  }
+
   Future<void> connect(String deviceId) {
     throw UnimplementedError('connect() has not been implemented.');
   }
 
   Future<void> disconnect(String deviceId) {
     throw UnimplementedError('disconnect() has not been implemented.');
+  }
+
+  Stream<ConnectionStateUpdate> connectionStateStream() {
+    throw UnimplementedError('connectionStateStream() has not been implemented.');
   }
 
   Stream<ConnectionStateUpdate> deviceConnectionState(String deviceId) {

@@ -1,6 +1,7 @@
 
 export 'src/ble_models.dart';
 import 'src/ble_models.dart';
+import 'src/ble_models.dart' as ble_models;
 import 'flutter_ble_platform_interface.dart';
 
 /// A cross-platform BLE API for scanning, connecting, and interacting with devices.
@@ -33,6 +34,16 @@ class FlutterBle {
     return FlutterBlePlatform.instance.checkPermissions();
   }
 
+  /// Returns the current Bluetooth adapter state on the active platform.
+  Future<BleAdapterState> getAdapterState() {
+    return FlutterBlePlatform.instance.getAdapterState();
+  }
+
+  /// Requests an MTU for an active connection and returns the negotiated value.
+  Future<int> requestMtu(String deviceId, int mtu) {
+    return FlutterBlePlatform.instance.requestMtu(deviceId, mtu);
+  }
+
   Future<void> connect(String deviceId) {
     return FlutterBlePlatform.instance.connect(deviceId);
   }
@@ -41,8 +52,16 @@ class FlutterBle {
     return FlutterBlePlatform.instance.disconnect(deviceId);
   }
 
+  Stream<ConnectionStateUpdate> connectionStateStream() {
+   return FlutterBlePlatform.instance.connectionStateStream();
+  }
+
   Stream<ConnectionStateUpdate> deviceConnectionState(String deviceId) {
-    return FlutterBlePlatform.instance.deviceConnectionState(deviceId);
+   return FlutterBlePlatform.instance.deviceConnectionState(deviceId);
+  }
+
+  String normalizeDeviceId(String deviceId) {
+   return ble_models.normalizeDeviceId(deviceId);
   }
 
   Future<List<BleService>> discoverServices(String deviceId) {
