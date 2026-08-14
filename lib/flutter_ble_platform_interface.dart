@@ -36,6 +36,14 @@ abstract class FlutterBlePlatform extends PlatformInterface {
     throw UnimplementedError('stopScan() has not been implemented.');
   }
 
+  Stream<bool> get isScanning {
+    throw UnimplementedError('isScanning has not been implemented.');
+  }
+
+  bool get isScanningNow {
+    throw UnimplementedError('isScanningNow has not been implemented.');
+  }
+
   /// Request the runtime permissions required for BLE operations. Returns true if granted.
   Future<bool> requestPermissions() {
     throw UnimplementedError('requestPermissions() has not been implemented.');
@@ -48,6 +56,42 @@ abstract class FlutterBlePlatform extends PlatformInterface {
 
   Future<BleAdapterState> getAdapterState() {
     throw UnimplementedError('getAdapterState() has not been implemented.');
+  }
+
+  Future<void> setLogLevel(LogLevel level, {bool color = true}) {
+    throw UnimplementedError('setLogLevel() has not been implemented.');
+  }
+
+  LogLevel get logLevel {
+    throw UnimplementedError('logLevel has not been implemented.');
+  }
+
+  Future<bool> get isSupported {
+    throw UnimplementedError('isSupported has not been implemented.');
+  }
+
+  Future<String> get adapterName {
+    throw UnimplementedError('adapterName has not been implemented.');
+  }
+
+  Future<void> turnOn({int timeout = 60}) {
+    throw UnimplementedError('turnOn() has not been implemented.');
+  }
+
+  Future<PhySupport> getPhySupport() {
+    throw UnimplementedError('getPhySupport() has not been implemented.');
+  }
+
+  Future<List<BleDevice>> get connectedDevices {
+    throw UnimplementedError('connectedDevices has not been implemented.');
+  }
+
+  Future<List<BleDevice>> get systemDevices {
+    throw UnimplementedError('systemDevices has not been implemented.');
+  }
+
+  Future<List<BleDevice>> get bondedDevices {
+    throw UnimplementedError('bondedDevices has not been implemented.');
   }
 
   Future<int> requestMtu(String deviceId, int mtu) {

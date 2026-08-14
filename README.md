@@ -61,6 +61,17 @@ final notificationSubscription = ble.subscribeToCharacteristic(deviceId, service
 
 Add BLE permissions to your app manifest and handle runtime permission requests for Android 12+.
 
+```xml
+<uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+<uses-permission
+    android:name="android.permission.BLUETOOTH_SCAN"
+    android:usesPermissionFlags="neverForLocation" />
+<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+```
+
 ### iOS
 
 Add Bluetooth usage descriptions to your app `Info.plist`:
@@ -77,4 +88,3 @@ Add Bluetooth usage descriptions to your app `Info.plist`:
 This plugin provides a cross-platform BLE API. It assumes the host app manages user permissions and Bluetooth availability.
 
 For apps that need a uniform identifier format across platforms, use `FlutterBle().normalizeDeviceId(deviceId)` before storing or comparing IDs. The helper trims whitespace and lowercases the value so Android MAC-style IDs and iOS/macOS UUIDs can be compared consistently.
-

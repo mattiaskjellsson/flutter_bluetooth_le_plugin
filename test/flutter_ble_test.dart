@@ -24,6 +24,39 @@ class MockFlutterBlePlatform
   Future<void> stopScan() => Future.value();
 
   @override
+  Stream<bool> get isScanning => Stream.value(false);
+
+  @override
+  bool get isScanningNow => false;
+
+  @override
+  Future<void> setLogLevel(LogLevel level, {bool color = true}) => Future.value();
+
+  @override
+  LogLevel get logLevel => LogLevel.none;
+
+  @override
+  Future<bool> get isSupported => Future.value(true);
+
+  @override
+  Future<String> get adapterName => Future.value('test-adapter');
+
+  @override
+  Future<void> turnOn({int timeout = 60}) => Future.value();
+
+  @override
+  Future<PhySupport> getPhySupport() => Future.value(PhySupport(le2M: true, leCoded: true));
+
+  @override
+  Future<List<BleDevice>> get connectedDevices => Future.value(<BleDevice>[]);
+
+  @override
+  Future<List<BleDevice>> get systemDevices => Future.value(<BleDevice>[]);
+
+  @override
+  Future<List<BleDevice>> get bondedDevices => Future.value(<BleDevice>[]);
+
+  @override
   Future<void> connect(String deviceId) => Future.value();
 
   @override

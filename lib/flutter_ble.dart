@@ -24,6 +24,14 @@ class FlutterBle {
     return FlutterBlePlatform.instance.stopScan();
   }
 
+  Stream<bool> get isScanning {
+    return FlutterBlePlatform.instance.isScanning;
+  }
+
+  bool get isScanningNow {
+    return FlutterBlePlatform.instance.isScanningNow;
+  }
+
   /// Request runtime permissions required for BLE operations (Android).
   Future<bool> requestPermissions() {
     return FlutterBlePlatform.instance.requestPermissions();
@@ -37,6 +45,42 @@ class FlutterBle {
   /// Returns the current Bluetooth adapter state on the active platform.
   Future<BleAdapterState> getAdapterState() {
     return FlutterBlePlatform.instance.getAdapterState();
+  }
+
+  Future<void> setLogLevel(LogLevel level, {bool color = true}) {
+    return FlutterBlePlatform.instance.setLogLevel(level, color: color);
+  }
+
+  LogLevel get logLevel {
+    return FlutterBlePlatform.instance.logLevel;
+  }
+
+  Future<bool> get isSupported {
+    return FlutterBlePlatform.instance.isSupported;
+  }
+
+  Future<String> get adapterName {
+    return FlutterBlePlatform.instance.adapterName;
+  }
+
+  Future<void> turnOn({int timeout = 60}) {
+    return FlutterBlePlatform.instance.turnOn(timeout: timeout);
+  }
+
+  Future<PhySupport> getPhySupport() {
+    return FlutterBlePlatform.instance.getPhySupport();
+  }
+
+  Future<List<BleDevice>> get connectedDevices {
+    return FlutterBlePlatform.instance.connectedDevices;
+  }
+
+  Future<List<BleDevice>> get systemDevices {
+    return FlutterBlePlatform.instance.systemDevices;
+  }
+
+  Future<List<BleDevice>> get bondedDevices {
+    return FlutterBlePlatform.instance.bondedDevices;
   }
 
   /// Requests an MTU for an active connection and returns the negotiated value.

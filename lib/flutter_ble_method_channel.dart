@@ -33,6 +33,9 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
   Stream<ConnectionStateUpdate>? _sharedConnectionStateStream;
   Stream<CharacteristicValue>? _sharedNotificationStream;
   final Map<String, Future<void>> _deviceWriteQueues = {};
+  final StreamController<bool> _isScanningController = StreamController<bool>.broadcast();
+  bool _isScanningNow = false;
+  LogLevel _logLevel = LogLevel.none;
 
   String _scanKey(List<String>? serviceUuids) {
     if (serviceUuids == null || serviceUuids.isEmpty) {
@@ -65,6 +68,10 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
           })
           .asBroadcastStream(
             onListen: (StreamSubscription<dynamic>? subscription) {
+              if (!_isScanningNow) {
+                _isScanningNow = true;
+                _isScanningController.add(true);
+              }
               methodChannel
                   .invokeMethod<void>('startScan', arguments)
                   .catchError((Object error, StackTrace stack) {
@@ -79,6 +86,10 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
               });
             },
             onCancel: (StreamSubscription<dynamic>? subscription) {
+              if (_isScanningNow) {
+                _isScanningNow = false;
+                _isScanningController.add(false);
+              }
               methodChannel.invokeMethod<void>('stopScan').catchError(
                 (Object error, StackTrace stack) {
                   FlutterError.reportError(
@@ -98,7 +109,89 @@ class MethodChannelFlutterBle extends FlutterBlePlatform {
 
   @override
   Future<void> stopScan() async {
+    if (_isScanningNow) {
+      _isScanningNow = false;
+      _isScanningController.add(false);
+    }
     await methodChannel.invokeMethod<void>('stopScan');
+  }
+
+  @override
+  Stream<bool> get isScanning {
+    return Stream<bool>.value(_isScanningNow).followedBy(_isScanningController.stream);
+  }
+
+  @override
+  bool get isScanningNow => _isScanningNow;
+
+  @override
+  Future<void> setLogLevel(LogLevel level, {bool color = true}) async {
+    _logLevel = level;
+    await methodChannel.invokeMethod<void>('setLogLevel', <String, Object?>{
+      'level': level.name,
+      'color': color,
+    });
+  }
+
+  @override
+  LogLevel get logLevel => _logLevel;
+
+  @override
+  Future<bool> get isSupported async {
+    final state = await getAdapterState();
+    return state != BleAdapterState.unsupported;
+  }
+
+  @override
+  Future<String> get adapterName async {
+    final name = await methodChannel.invokeMethod<String>('adapterName');
+    return name ?? '';
+  }
+
+  @override
+  Future<void> turnOn({int timeout = 60}) async {
+    await methodChannel.invokeMethod<void>('turnOn', <String, Object?>{
+      'timeout': timeout,
+    });
+  }
+
+  @override
+  Future<PhySupport> getPhySupport() async {
+    final raw = await methodChannel.invokeMethod<Map<Object?, Object?>>('getPhySupport');
+    if (raw == null) {
+      return PhySupport(le2M: false, leCoded: false);
+    }
+    return PhySupport.fromJson(raw);
+  }
+
+  @override
+  Future<List<BleDevice>> get connectedDevices async {
+    final rawDevices = await methodChannel.invokeMethod<List<Object?>>('connectedDevices');
+    return rawDevices
+            ?.cast<Map<Object?, Object?>>()
+            .map(BleDevice.fromJson)
+            .toList() ??
+        [];
+  }
+
+  @override
+  Future<List<BleDevice>> get systemDevices async {
+    final rawDevices = await methodChannel.invokeMethod<List<Object?>>('systemDevices');
+    return rawDevices
+            ?.cast<Map<Object?, Object?>>()
+            .map(BleDevice.fromJson)
+            .toList() ??
+        [];
+  }
+
+  @override
+  Future<List<BleDevice>> get bondedDevices async {
+    final rawDevices = await methodChannel.invokeMethod<List<Object?>>('bondedDevices');
+    return rawDevices
+            ?.cast<Map<Object?, Object?>>()
+            .map(BleDevice.fromJson)
+            .toList() ??
+        [];
   }
 
   @override

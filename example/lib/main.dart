@@ -47,6 +47,8 @@ class _BleHomePageState extends State<BleHomePage> {
 
   List<BleService> _services = <BleService>[];
   BleAdapterState _adapterState = BleAdapterState.unknown;
+  bool _isSupported = true;
+  String _adapterName = '-';
   String? _connectedDeviceId;
   String _status = 'Initializing';
   bool _permissionsGranted = true;
@@ -76,6 +78,7 @@ class _BleHomePageState extends State<BleHomePage> {
 
   Future<void> _initialize() async {
     await _refreshAdapterState();
+    await _refreshAdapterInfo();
     await _refreshPermissions();
     _setStatus('Ready');
   }
@@ -88,6 +91,21 @@ class _BleHomePageState extends State<BleHomePage> {
       _log('Adapter state: ${state.name}');
     } catch (error) {
       _log('Failed to read adapter state: $error');
+    }
+  }
+
+  Future<void> _refreshAdapterInfo() async {
+    try {
+      final bool supported = await _ble.isSupported;
+      final String name = await _ble.adapterName;
+      if (!mounted) return;
+      setState(() {
+        _isSupported = supported;
+        _adapterName = name;
+      });
+      _log('Adapter supported: $supported, name: $name');
+    } catch (error) {
+      _log('Failed to read adapter info: $error');
     }
   }
 
@@ -397,6 +415,8 @@ class _BleHomePageState extends State<BleHomePage> {
                     children: <Widget>[
                       Text('Status: $_status'),
                       Text('Adapter: ${_adapterState.name}'),
+                      Text('Adapter name: $_adapterName'),
+                      Text('Adapter supported: $_isSupported'),
                       Text(
                           'Permissions: ${_permissionsGranted ? 'granted' : 'missing'}'),
                       Text('Connected device: ${_connectedDeviceId ?? '-'}'),
@@ -409,6 +429,18 @@ class _BleHomePageState extends State<BleHomePage> {
                           ElevatedButton(
                             onPressed: _refreshAdapterState,
                             child: const Text('Refresh State'),
+                          ),
+                          ElevatedButton(
+                            onPressed: () async {
+                              try {
+                                await _ble.turnOn();
+                                await _refreshAdapterState();
+                                _log('Requested Bluetooth enable');
+                              } catch (error) {
+                                _log('Turn on failed: $error');
+                              }
+                            },
+                            child: const Text('Turn On Bluetooth'),
                           ),
                           ElevatedButton(
                             onPressed: _requestPermissions,

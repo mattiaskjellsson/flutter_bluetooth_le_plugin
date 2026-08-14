@@ -54,6 +54,20 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       checkPermissions(result: result)
     case "getAdapterState":
       result(stateDescription(centralManager.state))
+    case "adapterName":
+      result("CoreBluetooth")
+    case "setLogLevel":
+      result(nil)
+    case "turnOn":
+      result(centralManager.state == .poweredOn)
+    case "getPhySupport":
+      result(["le2M": false, "leCoded": false])
+    case "connectedDevices":
+      result(serializeDevices(Array(peripherals.values)))
+    case "systemDevices":
+      result(serializeDevices(Array(peripherals.values)))
+    case "bondedDevices":
+      result(serializeDevices(Array(peripherals.values)))
     case "requestMtu":
       requestMtu(call.arguments as? [String: Any], result: result)
     case "connect":
@@ -241,6 +255,18 @@ public class FlutterBlePlugin: NSObject, FlutterPlugin {
       "deviceId": deviceId,
       "connectionState": state,
     ]
+  }
+
+  private func serializeDevices(_ devices: [CBPeripheral]) -> [[String: Any]] {
+    return devices.map { peripheral in
+      [
+        "id": peripheral.identifier.uuidString,
+        "name": peripheral.name ?? NSNull(),
+        "rssi": NSNull(),
+        "serviceUuids": [],
+        "manufacturerData": [:],
+      ]
+    }
   }
 
   private func stateDescription(_ state: CBManagerState) -> String {

@@ -121,6 +121,37 @@ enum BleAdapterState {
   poweredOn,
 }
 
+enum LogLevel {
+  none,
+  error,
+  warning,
+  info,
+  debug,
+  verbose,
+}
+
+class PhySupport {
+  final bool le2M;
+  final bool leCoded;
+
+  PhySupport({
+    required this.le2M,
+    required this.leCoded,
+  });
+
+  factory PhySupport.fromJson(Map<Object?, Object?> json) {
+    return PhySupport(
+      le2M: json['le2M'] as bool? ?? false,
+      leCoded: json['leCoded'] as bool? ?? false,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'le2M': le2M,
+        'leCoded': leCoded,
+      };
+}
+
 String normalizeDeviceId(String deviceId) {
   return deviceId.trim().toLowerCase();
 }

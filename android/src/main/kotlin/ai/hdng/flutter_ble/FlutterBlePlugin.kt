@@ -64,6 +64,8 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     // Permission request handling
     private val permissionRequestCode = java.util.concurrent.atomic.AtomicInteger(1000)
     private val pendingPermissionResults = ConcurrentHashMap<Int, MethodChannel.Result>()
+    private val turnOnRequestCode = java.util.concurrent.atomic.AtomicInteger(2000)
+    private val pendingTurnOnResults = ConcurrentHashMap<Int, MethodChannel.Result>()
 
     // Use concurrent maps to avoid races between GATT callbacks and method channel threads.
     private val gattConnections = ConcurrentHashMap<String, BluetoothGatt>()
@@ -192,6 +194,32 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             }
             "getAdapterState" -> {
                 result.success(getAdapterState())
+            }
+            "adapterName" -> {
+                result.success(bluetoothAdapter?.name ?: "")
+            }
+            "setLogLevel" -> {
+                result.success(null)
+            }
+            "turnOn" -> {
+                turnOn(result)
+            }
+            "getPhySupport" -> {
+                result.success(
+                    mapOf(
+                        "le2M" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O),
+                        "leCoded" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O),
+                    )
+                )
+            }
+            "connectedDevices" -> {
+                result.success(serializeDevices(gattConnections.values.map { it.device }))
+            }
+            "systemDevices" -> {
+                result.success(serializeDevices(bluetoothAdapter?.bondedDevices?.toList().orEmpty()))
+            }
+            "bondedDevices" -> {
+                result.success(serializeDevices(bluetoothAdapter?.bondedDevices?.toList().orEmpty()))
             }
             "requestMtu" -> {
                 requestMtu(call.arguments as? Map<String, Any?>, result)
@@ -791,6 +819,41 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         }
     }
 
+    private fun turnOn(result: MethodChannel.Result) {
+        val adapter = bluetoothAdapter
+        if (adapter == null) {
+            result.success(false)
+            return
+        }
+        if (adapter.isEnabled) {
+            result.success(true)
+            return
+        }
+
+        val act = activity
+        if (act == null) {
+            result.success(false)
+            return
+        }
+
+        val requestCode = turnOnRequestCode.getAndIncrement()
+        pendingTurnOnResults[requestCode] = result
+        val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+        act.startActivityForResult(intent, requestCode)
+    }
+
+    private fun serializeDevices(devices: Collection<BluetoothDevice>): List<Map<String, Any?>> {
+        return devices.map { device ->
+            mapOf(
+                "id" to device.address,
+                "name" to device.name,
+                "rssi" to null,
+                "serviceUuids" to emptyList<String>(),
+                "manufacturerData" to emptyMap<String, List<Int>>(),
+            )
+        }
+    }
+
     private fun getRequiredPermissions(): Array<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
@@ -845,6 +908,16 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 return false
             }
         })
+        binding.addActivityResultListener(object : PluginRegistry.ActivityResultListener {
+            override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+                val result = pendingTurnOnResults.remove(requestCode)
+                if (result != null) {
+                    result.success(resultCode == Activity.RESULT_OK || bluetoothAdapter?.isEnabled == true)
+                    return true
+                }
+                return false
+            }
+        })
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
@@ -871,6 +944,8 @@ class FlutterBlePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
 
         pendingPermissionResults.values.forEach { it.success(false) }
         pendingPermissionResults.clear()
+        pendingTurnOnResults.values.forEach { it.success(false) }
+        pendingTurnOnResults.clear()
 
         connectResults.values.forEach { replyError(it, "lifecycle_cleanup", "Bluetooth session was interrupted.") }
         connectResults.clear()
